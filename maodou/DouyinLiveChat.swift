@@ -411,11 +411,11 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
         let (list, passing) = DYLiveIM.split(events)
         if let passing { ticker = passing }
         guard !list.isEmpty else { return }
-        // 弹幕合并 300ms 一批上屏：热门间一秒几十条逐条发布会拖卡画面/键盘
+        // 弹幕合并 500ms 一批上屏：热门间一秒几十条逐条发布会拖卡画面/键盘
         pendingEvents.append(contentsOf: list)
         guard flushTask == nil else { return }
         flushTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 300_000_000)
+            try? await Task.sleep(nanoseconds: 500_000_000)
             guard let self, !Task.isCancelled else { return }
             self.flushTask = nil
             let batch = self.pendingEvents; self.pendingEvents = []
@@ -576,7 +576,7 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
         ticks += 1
         // IM 原始数据已接通且输入框就绪：网页轮询只剩兜底，降到 5 秒一次，
         // 不再每秒全页扫描跟直播播放抢 CPU
-        if imActive, composer == .ready, ticks % 5 != 0 { return }
+        if imActive, composer == .ready, ticks % 10 != 0 { return }
         let token = generation
         let script = "({items: \(Self.pollJS), state: \(Self.composerStateJS)})"
         web.evaluateJavaScript(script) { [weak self] r, _ in
@@ -630,9 +630,17 @@ final class DYLiveChat: NSObject, ObservableObject, WKNavigationDelegate, WKScri
     (() => {
       const P = HTMLMediaElement.prototype;
       P.play = function () { try { this.muted = true; this.pause(); } catch (e) {} return Promise.resolve(); };
-      const kill = () => document.querySelectorAll('video,audio').forEach(v => { try { v.muted = true; v.pause(); v.removeAttribute('src'); v.load(); } catch (e) {} });
+      const killOne = v => { try { v.muted = true; v.pause(); v.removeAttribute('src'); v.load(); } catch (e) {} };
+      const kill = () => document.querySelectorAll('video,audio').forEach(killOne);
       document.addEventListener('DOMContentLoaded', kill);
-      new MutationObserver(kill).observe(document.documentElement, { childList: true, subtree: true });
+      // 只盯新加进来的 video/audio：聊天区每来一条弹幕都全页扫描会把网页拖卡、连带发热
+      new MutationObserver(ms => {
+        for (const m of ms) for (const n of m.addedNodes) {
+          if (n.nodeType !== 1) continue;
+          if (n.tagName === 'VIDEO' || n.tagName === 'AUDIO') killOne(n);
+          else if (n.querySelectorAll) n.querySelectorAll('video,audio').forEach(killOne);
+        }
+      }).observe(document.documentElement, { childList: true, subtree: true });
     })();
     """
 

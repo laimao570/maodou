@@ -7,9 +7,8 @@ struct DYLiveStream: Hashable {
     let url: URL
     let quality: String
     let isFLV: Bool
-    /// 水箱开大：弱网下进水管断 1 秒也不至于马上断流。
-    /// 代价是延迟多约 1 秒，直播场景换连贯更重要。
-    var cacheMS: Int32 { isFLV ? 1200 : 2000 }
+    /// 水箱开大（1.6.8）：1.2 秒太小，网络一抖就见底卡住。2.5 秒多约 1 秒延迟，换连贯。
+    var cacheMS: Int32 { isFLV ? 2500 : 3000 }
 }
 
 extension DYLiveRoom {
@@ -193,6 +192,7 @@ final class DYLiveModel: ObservableObject {
         return order.count - i
     }
     func setQuality(_ q: String?) {
+        stallQualityCap = nil
         quality = q
         UserDefaults.standard.set(q, forKey: "douyin_live_quality_v1")
         retry()
@@ -450,10 +450,18 @@ final class DYLiveModel: ObservableObject {
     }
 
     /// 选了清晰度就把它排最前，起不来才退回其他档。全局清晰度跨直播间保留。
+    /// 卡顿降档后记住上限（10 分钟）：换一间别又从高档起播、再卡一遍。手动选清晰度则清掉。
+    private var stallQualityCap: (rank: Int, until: TimeInterval)?
     private func orderedSources(_ room: DYLiveRoom) -> [DYLiveStream] {
         let all = room.liveStreams
-        guard let q = quality, all.contains(where: { $0.quality == q }) else { return all }
-        return all.filter { $0.quality == q } + all.filter { $0.quality != q }
+        if let q = quality, all.contains(where: { $0.quality == q }) {
+            return all.filter { $0.quality == q } + all.filter { $0.quality != q }
+        }
+        if let cap = stallQualityCap, ProcessInfo.processInfo.systemUptime < cap.until {
+            let under = all.filter { Self.qualityRank($0.quality) <= cap.rank }
+            if !under.isEmpty { return under + all.filter { Self.qualityRank($0.quality) > cap.rank } }
+        }
+        return all
     }
 
     // MARK: 预加载下一间（同推荐流里的 DYFeedLiveWarm）
@@ -573,7 +581,7 @@ final class DYLiveModel: ObservableObject {
                 guard let audio = c?.mediaPlayer.audio else { break }
                 if audio.volume != 0 { audio.volume = 0 }
                 if audio.isMuted { audio.isMuted = false }
-                try? await ddSleep(milliseconds: Double(CACurrentMediaTime() - t0 < 3 ? 30 : 200))
+                try? await ddSleep(milliseconds: Double(CACurrentMediaTime() - t0 < 3 ? 100 : 1000))
             }
         }
         warmCap?.cancel()
@@ -1039,8 +1047,8 @@ final class DYLiveModel: ObservableObject {
         armStallWatch(generation: generation)
         // 首包探测延后：进房头几秒带宽全给起播，不跟画面抢
         Task { [weak self] in
-            try? await ddSleep(seconds: 4)
-            guard let self, generation == self.streamGeneration else { return }
+            try? await ddSleep(seconds: 10)
+            guard let self, generation == self.streamGeneration, self.ready else { return }
             self.probeSources(generation: generation)
         }
     }
@@ -1092,7 +1100,7 @@ final class DYLiveModel: ObservableObject {
         // 补一个原来看不见的死法：卡在 buffering 时 state 不是 playing，
         // 上面的时钟检测直接返回，播放器能一直转圈。时钟 6 秒不前进就按卡顿处理。
         if vlc.mediaPlayer.state == .buffering,
-           let age = vlc.lastAdvanceAge, age > 2.5 {
+           let age = vlc.lastAdvanceAge, age > 5 {
             stallTicks = 0
             handleStall()
             return
@@ -1106,7 +1114,7 @@ final class DYLiveModel: ObservableObject {
         if lastStreamTime > 0, t - lastStreamTime < 0.25 {
             stallTicks += 1
             Self.log("DDSTALL tick=\(stallTicks) t=\(String(format: "%.1f", t)) q=\(sources.first?.quality ?? "-")")
-            if stallTicks >= 2 {
+            if stallTicks >= 4 {
                 stallTicks = 0
                 handleStall()
             }
@@ -1118,16 +1126,21 @@ final class DYLiveModel: ObservableObject {
 
     /// 卡顿时换线路：优先同档或更低档里首包最快的；15 秒冷却，防止来回抖。
     private func handleStall() {
-        // 先停下一间预加载，把带宽和解码全让给当前间
+        // 先停下一间预加载，把带宽和解码全让给当前间；之后 60 秒不再预加载
+        warmSuppressUntil = CACurrentMediaTime() + 60
         releaseWarm(reason: "stall")
         guard liveCanProgress, sources.count > 1 else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        guard now - lastStallActionAt > 6 else { return }
+        guard now - lastStallActionAt > 15 else { return }
         lastStallActionAt = now
         let currentRank = Self.qualityRank(sources.first?.quality)
-        var candidates = Array(sources.dropFirst()).filter { Self.qualityRank($0.quality) < currentRank && $0.isFLV }
-        if candidates.isEmpty { candidates = Array(sources.dropFirst()).filter { Self.qualityRank($0.quality) <= currentRank } }
-        if candidates.isEmpty { candidates = Array(sources.dropFirst()) }
+        // 只降档：已经是最低档就让它自己缓冲，重连换线只会更卡、还会来回跳
+        let candidates0 = Array(sources.dropFirst()).filter { Self.qualityRank($0.quality) < currentRank && $0.isFLV }
+        guard !candidates0.isEmpty else {
+            Self.log("DDSTALL lowest q=\(sources.first?.quality ?? "-") let-rebuffer")
+            return
+        }
+        var candidates = candidates0
         candidates.sort { a, b in
             let pa = probeResults[a.url] ?? 9
             let pb = probeResults[b.url] ?? 9
@@ -1138,13 +1151,14 @@ final class DYLiveModel: ObservableObject {
         guard let pick = candidates.first else { return }
         sources.removeAll { $0 == pick }
         sources.insert(pick, at: 0)
+        stallQualityCap = (Self.qualityRank(pick.quality), now + 600)
         Self.log("DDSTALL → switch q=\(pick.quality) flv=\(pick.isFLV) probe=\(String(format: "%.2f", probeResults[pick.url] ?? -1))s")
         startCurrentSource()
     }
 
     /// 后台量各线路首包耗时：只读 1KB 就取消，不改变起播顺序；卡顿时才知道哪条更快。
     private func probeSources(generation: UUID) {
-        let candidates = Array(sources.prefix(4))
+        let candidates = Array(sources.prefix(2))
         guard !candidates.isEmpty else { return }
         let now = ProcessInfo.processInfo.systemUptime
         // 20 秒内的探测结果还有效，别在弱网里反复用探测请求跟正片抢带宽。
@@ -1221,7 +1235,7 @@ final class DYLiveModel: ObservableObject {
         // 小黄车补拉延后：不与起播/H264换线同抢进房接口与带宽
         let targetID = currentID
         Task { [weak self] in
-            try? await ddSleep(seconds: 2.5)
+            try? await ddSleep(seconds: 6)
             guard let self, self.entered, self.currentID == targetID else { return }
             self.ensureProductNow()
         }
@@ -1358,6 +1372,15 @@ final class DYLiveModel: ObservableObject {
     private var warmed = Set<URL>()
     func warmNeighbors() {
         guard let id = currentID, let i = rooms.firstIndex(where: { $0.id == id }) else { return }
+        // 当前间还没出画时不暖邻居：进房头几秒带宽全给起播，出画后再暖
+        if entered, !ready {
+            Task { @MainActor [weak self] in
+                try? await ddSleep(seconds: 3)
+                guard let self, self.currentID == id, self.ready else { return }
+                self.warmNeighbors()
+            }
+            return
+        }
         let ids = [i + 1, i + 2, i - 1].filter { rooms.indices.contains($0) }
         // 相邻几间提前换好 H.264 FLV：滑过去时不用再等进房接口
         let now = Date()
@@ -1969,7 +1992,7 @@ struct DYLiveFeed: View {
             // 预览预热：官网页面渲染输入框要十几秒，停留 0.7 秒没翻走就先开起来，
             // 但快速上下翻台不会每间都开一次评论网页。
             // 进房也延后开评论网页：先让直播画面出画，网页不抢起播带宽/CPU；预览预热过则 loadedRoom 已命中直接返回
-            do { try await ddSleep(milliseconds: Double(model.entered ? 900 : 700)) } catch { return }
+            do { try await ddSleep(milliseconds: Double(model.entered ? 2500 : 700)) } catch { return }
             guard !Task.isCancelled, id == chatTarget else { return }
             chat.open(id)
         }

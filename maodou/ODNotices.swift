@@ -33,15 +33,15 @@ struct ODNotice: Codable, Identifiable, Equatable {
 /// 新条目 id 没读过 → 通知入口亮红点；popup=false 不弹窗打扰。
 enum DDUpdateNotices {
     static let all: [ODNotice] = [
-        ODNotice(id: "update-1.6.7", title: "\(DDBrand.displayName) 1.6.7 更新",
+        ODNotice(id: "update-1.6.8", title: "\(DDBrand.displayName) 1.6.8 更新",
                  body: """
 本次更新：
 【修复】
-· 本次更新内容不再读不到，不联网也能看
-· 新版本说明多路读取，一个不行换下一个
-· 读不到可以点重试
-· 大卡点赞等数字完整显示，不再被压成省略号
-· 右上角搜索完整显示，不再只剩省略号点点
+· 直播缓冲加大，网络抖一下不马上断画面
+· 进房头几秒不抢带宽，画面先出
+· 卡顿时只降一档并记住，不频繁重连
+· 弹幕网页不再拖卡发热
+· 删掉商城探针，小黄车照常跳官方
 """, date: "2026-12-26", popup: false)
     ]
 }

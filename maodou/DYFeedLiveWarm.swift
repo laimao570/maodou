@@ -143,7 +143,7 @@ final class DYFeedLiveWarm {
         muteKeeper?.cancel()
         // 用音量 0 而不是静音：iOS 上 VLC 静音 = 暂停音频输出并清空，取消静音要重启输出、重新对时，
         // 声音要晚一会才出来。音量 0 时音频照常在走，划到只把音量拉回来。
-        // 音频输出没建好前设音量无效（get 返回 -1），所以前 3 秒每 30ms 盯一次，之后 200ms。
+        // 音频输出没建好前设音量无效（get 返回 -1），所以前 3 秒每 100ms 盯一次，之后 1 秒。
         muteKeeper = Task { @MainActor [weak c] in
             let t0 = CACurrentMediaTime()
             while !Task.isCancelled {
@@ -151,7 +151,7 @@ final class DYFeedLiveWarm {
                 if audio.volume != 0 { audio.volume = 0 }
                 if audio.isMuted { audio.isMuted = false }
                 let fast = CACurrentMediaTime() - t0 < 3
-                try? await ddSleep(milliseconds: Double(fast ? 30 : 200))
+                try? await ddSleep(milliseconds: Double(fast ? 100 : 1000))
             }
         }
         cap?.cancel()
